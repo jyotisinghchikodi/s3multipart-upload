@@ -1,0 +1,15 @@
+spring:
+  application:
+    name: s3
+  servlet:
+    multipart:
+      max-file-size: 1GB
+      max-request-size: 1GB
+
+storage:
+  region: eu-west-1
+  accessKey: minioadmin
+  secretKey: minioadmin
+  endpoint: http://localhost:9000
+  bucket: fileup
+
