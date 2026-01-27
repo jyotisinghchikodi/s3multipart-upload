@@ -1,22 +1,24 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <title>Multipart Upload Sequential</title>
+    <meta charset="UTF-8" />
+    <title>Multipart Upload – Presigned URL Error Logging</title>
+
     <style>
-  body { font-family: Arial, sans-serif; margin: 40px; }
-  button { padding: 8px 16px; margin-top: 10px; }
-  progress { width: 100%; height: 20px; margin-top: 10px; }
-  pre { background: #f5f5f5; padding: 10px; height: 300px; overflow-y: auto; }
+body { font-family: Arial, sans-serif; margin: 40px; }
+button { padding: 8px 16px; margin-top: 10px; }
+progress { width: 100%; height: 20px; margin-top: 10px; }
+pre { background: #f5f5f5; padding: 10px; height: 340px; overflow-y: auto; }
 </style>
 </head>
+
 <body>
 
-<h2>Multipart Upload (S3 / MinIO) - Sequential</h2>
+<h2>Multipart Upload (Presigned URL + SHA‑256 + Error Logs)</h2>
 
 <input type="file" id="fileInput" />
-<br>
-<button onclick="startUpload()">Upload</button>
+<br/>
+<button onclick="startUpload()">Start Upload</button>
 
 <progress id="progressBar" value="0" max="100"></progress>
 <div id="status"></div>
@@ -26,102 +28,232 @@
 const API_BASE = "/upload";
 
 function log(msg) {
-  document.getElementById("log").textContent += msg + "\n";
+    document.getElementById("log").textContent += msg + "\n";
 }
 
+async function safeFetch(url, options, label) {
+    try {
+        const res = await fetch(url, options);
+        return res;
+    } catch (e) {
+        log(`❌ ${label} – network/CORS error: ${e.message}`);
+        throw e;
+    }
+}
+
+
+/* -------------------- SHA‑256 (Base64) -------------------- */
+async function sha256(blob) {
+    const buffer = await blob.arrayBuffer();
+    const hash = await crypto.subtle.digest("SHA-256", buffer);
+    return btoa(String.fromCharCode(...new Uint8Array(hash)));
+}
+
+/* -------------------- Chunk size -------------------- */
 function getChunkSize(fileSize) {
-  if (fileSize <= 100*1024*1024) return 5*1024*1024;  // 5MB
-  if (fileSize <= 500*1024*1024) return 10*1024*1024; // 10MB
-  return 25*1024*1024;                                 // 25MB+
+    if (fileSize <= 100 * 1024 * 1024) return 5 * 1024 * 1024;
+    if (fileSize <= 500 * 1024 * 1024) return 10 * 1024 * 1024;
+    return 25 * 1024 * 1024;
 }
 
-async function startUpload() {
- // ✅ Start timer
-  const startTime = Date.now();
-  const file = document.getElementById("fileInput").files[0];
-  if (!file) {
-    alert("Select a file first!");
-    return;
-  }
+/* -------------------- Tampered data -------------------- */
+function createTamperedChunk(originalChunk) {
+    const buf = new Uint8Array(originalChunk.size);
+    buf.fill(0x61); // 'a'
+    return new Blob([buf], { type: "application/octet-stream" });
+}
 
-  const progress = document.getElementById("progressBar");
-  const status = document.getElementById("status");
-  const completedParts = [];
-  let uploadedCount = 0;
+/* -------------------- Parse AWS XML error -------------------- */
+function parseS3XmlError(xmlText) {
+    try {
+        const parser = new DOMParser();
+        const xml = parser.parseFromString(xmlText, "application/xml");
+        return {
+            code: xml.querySelector("Code")?.textContent,
+            message: xml.querySelector("Message")?.textContent,
+            requestId: xml.querySelector("RequestId")?.textContent,
+            hostId: xml.querySelector("HostId")?.textContent
+        };
+    } catch {
+        return null;
+    }
+}
 
-  try {
-    status.innerText = "Initializing upload...";
-    log(`Initializing upload for file: ${file.name}`);
+/* -------------------- Log exact S3 error -------------------- */
+async function logS3Error(response, label) {
+    log(`❌ ${label}`);
+    log(`HTTP ${response.status} ${response.statusText}`);
 
-    // 1️⃣ INIT
-    const initRes = await fetch(`${API_BASE}/init`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fileName: file.name, contentType: file.type })
-    });
-    const { uploadId, key } = await initRes.json();
-    log(`UploadId: ${uploadId}, Key: ${key}`);
-
-    // 2️⃣ Slice file
-    const chunkSize = getChunkSize(file.size);
-    const totalParts = Math.ceil(file.size / chunkSize);
-    log(`Chunk size: ${chunkSize/(1024*1024)} MB, Total parts: ${totalParts}`);
-
-    // 3️⃣ Sequentially upload each part
-    for (let i = 0; i < totalParts; i++) {
-      const partNumber = i + 1;
-      const start = i * chunkSize;
-      const end = Math.min(start + chunkSize, file.size);
-      const chunk = file.slice(start, end);
-
-      log(`Uploading part ${partNumber}/${totalParts}...`);
-
-      // Presign
-      const presignRes = await fetch(`${API_BASE}/presign`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ uploadId, key, partNumber })
-      });
-      const { url } = await presignRes.json();
-
-      // Upload chunk
-      const s3Res = await fetch(url, { method: "PUT", body: chunk });
-      if (!s3Res.ok) throw new Error(`Upload failed for part ${partNumber}`);
-
-      // Capture ETag
-      const etag = s3Res.headers.get("ETag");
-      if (!etag) throw new Error(`ETag missing for part ${partNumber}`);
-
-      completedParts.push({ partNumber, etag });
-      uploadedCount++;
-      progress.value = Math.round((uploadedCount / totalParts) * 100);
-      status.innerText = `Uploaded ${uploadedCount}/${totalParts} parts`;
-      log(`Part ${partNumber} uploaded, ETag: ${etag}`);
+    let bodyText = "";
+    try {
+        bodyText = await response.text();
+    } catch {
+        bodyText = "<unable to read response body>";
     }
 
-    // 4️⃣ Complete multipart upload
-    completedParts.sort((a,b) => a.partNumber - b.partNumber);
-    status.innerText = "Completing upload...";
-    log("Calling complete API...");
+    if (bodyText) {
+        log("---- Raw S3 Error Body ----");
+        log(bodyText);
+        log("---------------------------");
 
-    const completeRes = await fetch(`${API_BASE}/complete`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ uploadId, key, parts: completedParts })
-    });
-    if (!completeRes.ok) throw new Error("Complete API failed");
- // ✅ End timer
-    const endTime = Date.now();
-    const timeTaken = ((endTime - startTime) / 1000).toFixed(2); // seconds
+        const parsed = parseS3XmlError(bodyText);
+        if (parsed?.code) {
+            log("---- Parsed S3 Error ----");
+            log(`Code      : ${parsed.code}`);
+            log(`Message   : ${parsed.message}`);
+            log(`RequestId : ${parsed.requestId}`);
+            log(`HostId    : ${parsed.hostId}`);
+            log("--------------------------");
+        }
+    }
+}
 
-    status.innerText = `✅ Upload completed successfully in ${timeTaken} seconds`;
-    log(`All parts uploaded and completed in ${timeTaken} seconds`);
+/* ==================== MAIN FLOW ==================== */
+async function startUpload() {
+    const file = document.getElementById("fileInput").files[0];
+    if (!file) {
+        alert("Select a file first!");
+        return;
+    }
 
-  } catch (err) {
-    console.error(err);
-    status.innerText = "❌ Upload failed";
-    log("ERROR: " + err.message);
-  }
+    const progress = document.getElementById("progressBar");
+    const status = document.getElementById("status");
+    const completedParts = [];
+
+    try {
+        status.innerText = "Initializing upload...";
+        log(`Initializing upload for: ${file.name}`);
+
+        /* 1️⃣ INIT */
+        const initRes = await fetch(`${API_BASE}/init`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                fileName: file.name,
+                contentType: file.type
+            })
+        });
+
+        const { uploadId, key } = await initRes.json();
+        log(`UploadId: ${uploadId}`);
+        log(`Key     : ${key}`);
+
+        /* 2️⃣ Slice */
+        const chunkSize = getChunkSize(file.size);
+        const totalParts = Math.ceil(file.size / chunkSize);
+        log(`Chunk size: ${(chunkSize / (1024 * 1024)).toFixed(2)} MB`);
+        log(`Total parts: ${totalParts}`);
+
+        /* 3️⃣ Upload parts */
+        for (let i = 0; i < totalParts; i++) {
+            const partNumber = i + 1;
+            const start = i * chunkSize;
+            const end = Math.min(start + chunkSize, file.size);
+            const chunk = file.slice(start, end);
+
+            log(`\nUploading part ${partNumber}/${totalParts}`);
+
+            const checksumSHA256 = await sha256(chunk);
+            log(`Checksum: ${checksumSHA256}`);
+
+            /* presign */
+            const presignRes = await fetch(`${API_BASE}/presign`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    uploadId,
+                    key,
+                    partNumber,
+                    partSize: chunk.size,
+                    checksumSHA256
+                })
+            });
+
+            const { url } = await presignRes.json();
+
+            /* VALID upload */
+            const s3Res = await safeFetch(url, {
+                method: "PUT",
+                body: chunk,
+                headers: {
+                    "x-amz-checksum-sha256": checksumSHA256,
+                    "x-amz-sdk-checksum-algorithm": "SHA256",
+                    "Content-Length": chunk.size
+                }
+            }, `PUT part ${partNumber}`);
+
+
+            if (!s3Res.ok) {
+                log("---- Response headers ----");
+                for (const [k, v] of s3Res.headers.entries()) {
+                    log(`${k}: ${v}`);
+                }
+                await logS3Error(s3Res, `Valid upload failed for part ${partNumber}`);
+                throw new Error("Valid upload failed");
+            }
+
+
+            const etag = s3Res.headers.get("ETag");
+            completedParts.push({ partNumber, etag, checksumSHA256 });
+            log(`✅ Part ${partNumber} uploaded (ETag: ${etag})`);
+
+            /* ❌ Tamper test */
+            log("⚠️ Reusing same presigned URL with tampered data");
+
+            const tamperedChunk = createTamperedChunk(chunk);
+            const tamperedChecksum = await sha256(tamperedChunk);
+
+            const tamperRes = await safeFetch(url, {
+                method: "PUT",
+                body: tamperedChunk,
+                headers: {
+                    "x-amz-checksum-sha256": tamperedChecksum,
+                    "x-amz-sdk-checksum-algorithm": "SHA256",
+                    "Content-Length": tamperedChunk.size
+                }
+            }, `PUT part ${partNumber}`);
+
+            if (tamperRes.ok) {
+                log("❌ SECURITY ISSUE: Tampered upload succeeded");
+            } else {
+                log("---- Response headers ----");
+                for (const [k, v] of tamperRes.headers.entries()) {
+                    log(`${k}: ${v}`);
+                }
+                await logS3Error(tamperRes, "Tampered upload rejected (expected) for part ${partNumber}");
+            }
+
+            progress.value = Math.round((partNumber / totalParts) * 100);
+        }
+
+        /* 4️⃣ COMPLETE */
+        status.innerText = "Completing upload...";
+        log("\nCompleting multipart upload...");
+
+        completedParts.sort((a, b) => a.partNumber - b.partNumber);
+
+        const completeRes = await fetch(`${API_BASE}/complete`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                uploadId,
+                key,
+                parts: completedParts
+            })
+        });
+
+        if (!completeRes.ok) {
+            throw new Error("CompleteMultipartUpload failed");
+        }
+
+        status.innerText = "✅ Upload completed successfully";
+        log("🎉 Multipart upload completed");
+
+    } catch (err) {
+        console.error(err);
+        status.innerText = "❌ Upload failed";
+        log(`ERROR: ${err.message}`);
+    }
 }
 </script>
 

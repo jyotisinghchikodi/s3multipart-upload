@@ -4,11 +4,15 @@ import com.fileupload.s3.StorageProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
+import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
 
 import java.net.URI;
 
@@ -36,7 +40,7 @@ public class S3ClientConfig {
 
         return builder.build();
     }
-    @Bean
+    @Bean(name = "presigner")
     S3Presigner presigner(StorageProperties props) {
 
         return S3Presigner.builder()
@@ -49,6 +53,39 @@ public class S3ClientConfig {
                         )
                 )
                 .region(Region.of(props.region()))
+                .build();
+    }
+
+
+    @Bean
+    public StsClient stsClient(StorageProperties props) {
+        return StsClient.builder()
+                .region(Region.of(props.region()))
+                .build();
+    }
+
+    @Bean
+    public AwsCredentialsProvider presignCredentialsProvider(StsClient stsClient) {
+
+        AssumeRoleRequest assumeRoleRequest =
+                AssumeRoleRequest.builder()
+                        .roleArn("arn:aws:iam::<ACCOUNT_ID>:role/s3-presign-role")
+                        .roleSessionName("s3-presign-session")
+                        .durationSeconds(900) // 15 minutes
+                        .build();
+
+        return StsAssumeRoleCredentialsProvider.builder()
+                .stsClient(stsClient)
+                .refreshRequest(assumeRoleRequest)
+                .build(); // 🔁 auto refresh happens here
+    }
+
+    @Bean
+    public S3Presigner s3Presigner(AwsCredentialsProvider presignCredentialsProvider, StorageProperties props) {
+
+        return S3Presigner.builder()
+                .region(Region.of(props.region()))
+                .credentialsProvider(presignCredentialsProvider)
                 .build();
     }
 }
